@@ -70,6 +70,7 @@ async function loadData() {
             }
             render();
             autoBackfillMetacriticScores();
+            maybeTriggerOneTimeWrapped();
         } else {
             // Firebase is empty, attempt to migrate local data up
             const saved = localStorage.getItem('mediaTrackerState');
@@ -94,6 +95,7 @@ async function loadData() {
             }
             render();
             autoBackfillMetacriticScores();
+            maybeTriggerOneTimeWrapped();
         }
     }, (error) => {
         console.error("Firebase Months Read Error:", error);
@@ -1489,13 +1491,18 @@ function getAllRatings() {
                             }
                         }
                         const metacritic = lookupMetacriticScore(title, type, entry, month);
+                        const imageUrl = (month.mode === 'dictator' && month.globalPicks && month.globalPicks[type + 'Image'])
+                            ? month.globalPicks[type + 'Image']
+                            : (entry.imageUrl || '');
                         ratings.push({
                             monthId: month.id,
                             monthName: month.name,
+                            sortKey: month.sortKey || parseInt(month.id, 10) || 0,
                             year: month.name.split(' ').pop(),
                             user: user,
                             type: type,
                             title: title,
+                            imageUrl: imageUrl,
                             rating: parseFloat(entry.rating),
                             metacritic: metacritic,
                             author: author,
@@ -1694,6 +1701,10 @@ window.renderStats = function (personFilter = 'ALL', highLowMediaFilter = 'ALL',
     const selDictatorMedia = m => m === dictatorMediaFilter ? 'selected' : '';
     const selDictatorYear = y => y === dictatorYearFilter ? 'selected' : '';
 
+    const wrappedYears = getAvailableWrappedYears();
+    const defaultWrappedYear = wrappedYears[0] || String(new Date().getFullYear());
+    const defaultWrappedUser = (currentUser && USERS.includes(currentUser)) ? currentUser : USERS[0];
+
     const html = `
         <div class="month-header">
             <div class="month-title">
@@ -1703,6 +1714,24 @@ window.renderStats = function (personFilter = 'ALL', highLowMediaFilter = 'ALL',
         </div>
 
         <div class="user-grid">
+            <!-- Year Wrapped Replay Banner -->
+            <div class="wrapped-stats-banner">
+                <div class="wrapped-stats-banner-text">
+                    <div class="wrapped-stats-banner-eyebrow">✨ 1x1x1 Club Exclusive</div>
+                    <h3 class="wrapped-stats-banner-title">Your Year Wrapped Is Ready</h3>
+                    <div class="wrapped-stats-banner-sub">Swipe through your highest highs, lowest regrets, taste twin, and club critic persona.</div>
+                </div>
+                <div class="wrapped-stats-banner-controls">
+                    <select id="wrapped-stats-year" aria-label="Year Wrapped year">
+                        ${wrappedYears.map(y => `<option value="${y}" ${y === defaultWrappedYear ? 'selected' : ''}>${y}</option>`).join('')}
+                    </select>
+                    <select id="wrapped-stats-user" aria-label="Year Wrapped member">
+                        ${USERS.map(u => `<option value="${u}" ${u === defaultWrappedUser ? 'selected' : ''}>${u}</option>`).join('')}
+                    </select>
+                    <button type="button" class="wrapped-launch-btn" onclick="launchWrappedFromStats()">🎉 Open Wrapped</button>
+                </div>
+            </div>
+
             <!-- Top 5 Highest & Lowest Rated Combo -->
             <div class="user-card" style="grid-column: 1 / -1;">
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap: wrap; gap: 1rem; margin-bottom: 1rem;">
@@ -2338,6 +2367,7 @@ window.attemptLogin = function () {
             appContainer.style.display = 'block';
             headerUsernameLabel.textContent = `User: ${currentUser}`;
             render();
+            maybeTriggerOneTimeWrapped();
         })
         .catch((error) => {
             console.error("Login Error:", error);
@@ -2348,6 +2378,8 @@ window.attemptLogin = function () {
 logoutBtn.addEventListener('click', () => {
     auth.signOut().then(() => {
         currentUser = null;
+        wrappedAutoPopupChecked = false;
+        closeYearWrapped();
         localStorage.removeItem('mediaTrackerUser');
         appContainer.style.display = 'none';
         loginOverlay.style.display = 'flex';
@@ -3667,3 +3699,1201 @@ window.wishlistFetchImage = async function(type) {
     });
     document.getElementById('image-select-modal').classList.remove('hidden');
 };
+
+// --- Global Top Search Bar ---
+function escapeSearchHtml(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function normalizeSearchString(str) {
+    return String(str || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/['’`]/g, '')
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function highlightSearchText(text, rawQuery) {
+    const rawStr = String(text || '');
+    const cleanedTokens = normalizeSearchString(rawQuery)
+        .split(' ')
+        .filter(t => t.length >= 2);
+    if (cleanedTokens.length === 0) return escapeSearchHtml(rawStr);
+
+    // Match on raw text (tolerating optional apostrophes) so HTML entities like &amp; are never split
+    const tokenPatterns = cleanedTokens
+        .sort((a, b) => b.length - a.length)
+        .map(tok => tok.split('').map(ch => ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join("['’`]*"));
+
+    try {
+        const regex = new RegExp(`(${tokenPatterns.join('|')})`, 'gi');
+        let result = '';
+        let lastIndex = 0;
+        let match;
+        while ((match = regex.exec(rawStr)) !== null) {
+            if (match.index > lastIndex) {
+                result += escapeSearchHtml(rawStr.slice(lastIndex, match.index));
+            }
+            result += `<mark class="search-highlight">${escapeSearchHtml(match[0])}</mark>`;
+            lastIndex = regex.lastIndex;
+            if (match[0].length === 0) regex.lastIndex++;
+        }
+        if (lastIndex < rawStr.length) {
+            result += escapeSearchHtml(rawStr.slice(lastIndex));
+        }
+        return result;
+    } catch (e) {
+        return escapeSearchHtml(rawStr);
+    }
+}
+
+window.buildGlobalSearchRecords = function () {
+    const records = [];
+    if (!state || !Array.isArray(state.months)) return records;
+
+    const sortedMonths = [...state.months].sort((a, b) => {
+        const keyA = a.sortKey || parseInt(a.id, 10) || 0;
+        const keyB = b.sortKey || parseInt(b.id, 10) || 0;
+        return keyB - keyA;
+    });
+
+    sortedMonths.forEach(month => {
+        const monthGroups = [];
+        const sortKey = month.sortKey || parseInt(month.id, 10) || 0;
+
+        const addOrMergeGroup = (type, title, user, rating, imageUrl, author, isAlsoConsumed, isDictatorPick) => {
+            const trimmed = (title || '').trim();
+            if (!trimmed) return;
+            let group = monthGroups.find(g => g.type === type && isSimilarTitle(g.title, trimmed));
+            if (!group) {
+                group = {
+                    monthId: month.id,
+                    monthName: month.name,
+                    sortKey,
+                    isDictatorMonth: month.mode === 'dictator',
+                    dictator: month.dictator || null,
+                    isDictatorPick: Boolean(isDictatorPick),
+                    type,
+                    title: trimmed,
+                    imageUrl: imageUrl || '',
+                    author: author || '',
+                    entries: []
+                };
+                monthGroups.push(group);
+            } else {
+                if (!group.imageUrl && imageUrl) group.imageUrl = imageUrl;
+                if (!group.author && author) group.author = author;
+                if (isDictatorPick) group.isDictatorPick = true;
+            }
+
+            if (user) {
+                const alreadyAdded = group.entries.some(e => e.user === user && e.isAlsoConsumed === Boolean(isAlsoConsumed));
+                if (!alreadyAdded) {
+                    group.entries.push({
+                        user,
+                        rating: rating !== undefined && rating !== null ? String(rating).trim() : '',
+                        isAlsoConsumed: Boolean(isAlsoConsumed)
+                    });
+                }
+            }
+        };
+
+        if (month.mode === 'dictator' && month.globalPicks) {
+            MEDIA_TYPES.forEach(type => {
+                const gTitle = (month.globalPicks[type] || '').trim();
+                if (!gTitle) return;
+                const gImage = month.globalPicks[type + 'Image'] || '';
+                const gAuthor = type === 'book' ? (month.globalPicks.bookAuthor || '') : '';
+                // Ensure the pick is indexed even if nobody has rated it yet
+                addOrMergeGroup(type, gTitle, null, '', gImage, gAuthor, false, true);
+                USERS.forEach(user => {
+                    const entry = month.entries?.[user]?.[type];
+                    if (entry && entry.rating !== undefined && entry.rating !== null && String(entry.rating).trim() !== '') {
+                        addOrMergeGroup(type, gTitle, user, entry.rating, gImage || entry.imageUrl, gAuthor, false, true);
+                    }
+                });
+            });
+        } else {
+            MEDIA_TYPES.forEach(type => {
+                USERS.forEach(user => {
+                    const entry = month.entries?.[user]?.[type];
+                    if (!entry) return;
+                    const title = (entry.title || '').trim();
+                    if (!title) return;
+                    addOrMergeGroup(
+                        type,
+                        title,
+                        user,
+                        entry.rating,
+                        entry.imageUrl || '',
+                        type === 'book' ? (entry.author || '') : '',
+                        false,
+                        false
+                    );
+                });
+            });
+        }
+
+        // Also Consumed entries across all users
+        USERS.forEach(user => {
+            const alsoList = month.entries?.[user]?.alsoConsumed || [];
+            alsoList.forEach(item => {
+                if (!item || !item.title) return;
+                addOrMergeGroup(
+                    item.type || 'other',
+                    item.title,
+                    user,
+                    item.rating,
+                    '',
+                    '',
+                    true,
+                    false
+                );
+            });
+        });
+
+        records.push(...monthGroups);
+    });
+
+    return records;
+};
+
+window.searchGlobalMedia = function (rawQuery) {
+    const trimmed = String(rawQuery || '').trim();
+    if (trimmed.length < 2) return null;
+
+    const normQuery = normalizeSearchString(trimmed);
+    if (!normQuery) return [];
+    const queryTokens = normQuery.split(' ').filter(Boolean);
+
+    const records = buildGlobalSearchRecords();
+    const matched = [];
+
+    records.forEach(rec => {
+        const normTitle = normalizeSearchString(rec.title);
+        const normAuthor = normalizeSearchString(rec.author);
+        const titleWords = normTitle.split(' ').filter(Boolean);
+
+        let score = 0;
+        if (normTitle === normQuery) {
+            score = 120;
+        } else if (normTitle.startsWith(normQuery)) {
+            score = 100;
+        } else if (titleWords.some(w => w.startsWith(normQuery))) {
+            score = 85;
+        } else if (normTitle.includes(normQuery)) {
+            score = 70;
+        } else if (queryTokens.length > 0 && queryTokens.every(tok => normTitle.includes(tok))) {
+            score = 55;
+        } else if (normAuthor && (normAuthor.includes(normQuery) || (queryTokens.length > 0 && queryTokens.every(tok => normAuthor.includes(tok))))) {
+            score = 35;
+        }
+
+        if (score > 0) {
+            matched.push({ ...rec, matchScore: score });
+        }
+    });
+
+    matched.sort((a, b) => b.matchScore - a.matchScore || b.sortKey - a.sortKey);
+    return matched;
+};
+
+let globalSearchActiveIndex = -1;
+let globalSearchCurrentResults = [];
+
+function hideGlobalSearchDropdown() {
+    const resultsEl = document.getElementById('global-search-results');
+    if (resultsEl) resultsEl.classList.add('hidden');
+    globalSearchActiveIndex = -1;
+}
+
+window.jumpToSearchResult = function (monthId, usersCsv) {
+    const month = state.months.find(m => m.id === monthId);
+    if (!month) return;
+
+    state.currentMonthId = monthId;
+    state.viewMode = 'month';
+
+    const inputEl = document.getElementById('global-search-input');
+    const clearBtn = document.getElementById('global-search-clear');
+    if (inputEl) {
+        inputEl.value = '';
+        inputEl.blur();
+    }
+    if (clearBtn) clearBtn.classList.add('hidden');
+    hideGlobalSearchDropdown();
+
+    render();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    const targetUsers = (usersCsv || '').split(',').filter(Boolean);
+    if (targetUsers.length > 0) {
+        setTimeout(() => {
+            targetUsers.forEach(u => {
+                const card = document.getElementById(`user-card-${u}`);
+                if (card) {
+                    card.classList.remove('search-target-highlight');
+                    void card.offsetWidth;
+                    card.classList.add('search-target-highlight');
+                    setTimeout(() => card.classList.remove('search-target-highlight'), 2400);
+                }
+            });
+        }, 60);
+    }
+};
+
+function renderGlobalSearchResults(rawQuery) {
+    const resultsEl = document.getElementById('global-search-results');
+    if (!resultsEl) return;
+
+    const matches = searchGlobalMedia(rawQuery);
+    if (matches === null) {
+        globalSearchCurrentResults = [];
+        hideGlobalSearchDropdown();
+        return;
+    }
+
+    const MAX_RESULTS = 15;
+    globalSearchCurrentResults = matches.slice(0, MAX_RESULTS);
+    globalSearchActiveIndex = -1;
+
+    if (globalSearchCurrentResults.length === 0) {
+        resultsEl.innerHTML = `<div class="global-search-empty">No one has tracked "<strong>${escapeSearchHtml(rawQuery.trim())}</strong>" yet.</div>`;
+        resultsEl.classList.remove('hidden');
+        return;
+    }
+
+    const typeIconMap = { game: '🎮', movie: '🎬', book: '📕', tv: '📺', other: '✨' };
+
+    const itemsHtml = globalSearchCurrentResults.map((item, idx) => {
+        const icon = typeIconMap[item.type] || '✨';
+        const thumbHtml = item.imageUrl
+            ? `<img src="${escapeSearchHtml(item.imageUrl)}" alt="" class="global-search-thumb" />`
+            : `<div class="global-search-thumb-placeholder">${icon}</div>`;
+
+        const highlightedTitle = highlightSearchText(item.title, rawQuery);
+        const authorHtml = item.author
+            ? `<span style="font-size:0.75rem; color:var(--text-secondary); white-space:nowrap;">by ${highlightSearchText(item.author, rawQuery)}</span>`
+            : '';
+
+        const monthLabel = item.isDictatorPick
+            ? `👑 ${escapeSearchHtml(item.monthName)}`
+            : `📅 ${escapeSearchHtml(item.monthName)}`;
+        const monthPillClass = item.isDictatorPick ? 'global-search-month-pill dictator-pill' : 'global-search-month-pill';
+
+        let chipsHtml = '';
+        if (item.entries.length > 0) {
+            chipsHtml = item.entries.map(e => {
+                const userColor = USER_COLORS[e.user] || 'var(--accent)';
+                const ratingHtml = e.rating
+                    ? `<span class="global-search-rating-val" style="color:${getRatingColor(e.rating)};">${escapeSearchHtml(e.rating)}/10</span>`
+                    : `<span style="color:var(--text-secondary); font-style:italic; font-size:0.74rem;">Unrated</span>`;
+                const alsoTag = e.isAlsoConsumed ? `<span class="global-search-also-tag">(Also)</span>` : '';
+                return `
+                    <span class="global-search-score-chip">
+                        <span class="global-search-user-dot" style="background:${userColor};"></span>
+                        <span class="global-search-user-name">${escapeSearchHtml(e.user)}</span>
+                        ${ratingHtml}
+                        ${alsoTag}
+                    </span>
+                `;
+            }).join('');
+        } else if (item.isDictatorPick) {
+            chipsHtml = `<span style="font-size:0.76rem; color:var(--text-secondary); font-style:italic;">Dictator pick (${escapeSearchHtml(item.dictator || 'Club')}) · No ratings yet</span>`;
+        }
+
+        const usersCsv = item.entries.map(e => e.user).join(',');
+
+        return `
+            <button type="button" class="global-search-item" data-search-idx="${idx}" onclick="jumpToSearchResult('${escapeSearchHtml(item.monthId)}', '${escapeSearchHtml(usersCsv)}')">
+                ${thumbHtml}
+                <div class="global-search-item-body">
+                    <div class="global-search-item-top">
+                        <div class="global-search-title-group">
+                            <span class="global-search-title" title="${escapeSearchHtml(item.title)}">${highlightedTitle}</span>
+                            <span class="global-search-type-tag">${escapeSearchHtml(item.type)}</span>
+                            ${authorHtml}
+                        </div>
+                        <span class="${monthPillClass}">${monthLabel}</span>
+                    </div>
+                    <div class="global-search-scores-row">
+                        ${chipsHtml}
+                    </div>
+                </div>
+                <span class="global-search-arrow" aria-hidden="true">→</span>
+            </button>
+        `;
+    }).join('');
+
+    const footerHtml = matches.length > MAX_RESULTS
+        ? `<div class="global-search-footer">Showing top ${MAX_RESULTS} of ${matches.length} matches — keep typing to narrow down</div>`
+        : `<div class="global-search-footer">Click any listing to open that month</div>`;
+
+    resultsEl.innerHTML = itemsHtml + footerHtml;
+    resultsEl.classList.remove('hidden');
+}
+
+(function initGlobalSearch() {
+    const wrapper = document.getElementById('global-search-wrapper');
+    const inputEl = document.getElementById('global-search-input');
+    const clearBtn = document.getElementById('global-search-clear');
+    const resultsEl = document.getElementById('global-search-results');
+    if (!wrapper || !inputEl || !resultsEl) return;
+
+    const updateActiveHighlight = () => {
+        const items = resultsEl.querySelectorAll('.global-search-item');
+        items.forEach((el, idx) => {
+            el.classList.toggle('active', idx === globalSearchActiveIndex);
+            if (idx === globalSearchActiveIndex) {
+                el.scrollIntoView({ block: 'nearest' });
+            }
+        });
+    };
+
+    inputEl.addEventListener('input', () => {
+        const val = inputEl.value;
+        if (clearBtn) clearBtn.classList.toggle('hidden', val.length === 0);
+        renderGlobalSearchResults(val);
+    });
+
+    inputEl.addEventListener('focus', () => {
+        if (inputEl.value.trim().length >= 2) {
+            renderGlobalSearchResults(inputEl.value);
+        }
+    });
+
+    inputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            hideGlobalSearchDropdown();
+            inputEl.blur();
+            return;
+        }
+        if (resultsEl.classList.contains('hidden') || globalSearchCurrentResults.length === 0) return;
+
+        if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            globalSearchActiveIndex = (globalSearchActiveIndex + 1) % globalSearchCurrentResults.length;
+            updateActiveHighlight();
+        } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            globalSearchActiveIndex = (globalSearchActiveIndex - 1 + globalSearchCurrentResults.length) % globalSearchCurrentResults.length;
+            updateActiveHighlight();
+        } else if (e.key === 'Enter') {
+            e.preventDefault();
+            const targetIdx = globalSearchActiveIndex >= 0 ? globalSearchActiveIndex : 0;
+            const chosen = globalSearchCurrentResults[targetIdx];
+            if (chosen) {
+                jumpToSearchResult(chosen.monthId, chosen.entries.map(x => x.user).join(','));
+            }
+        }
+    });
+
+    if (clearBtn) {
+        clearBtn.addEventListener('click', () => {
+            inputEl.value = '';
+            clearBtn.classList.add('hidden');
+            hideGlobalSearchDropdown();
+            inputEl.focus();
+        });
+    }
+
+    document.addEventListener('click', (e) => {
+        if (!wrapper.contains(e.target)) {
+            hideGlobalSearchDropdown();
+        }
+    });
+})();
+
+// --- Year Wrapped Story Experience ---
+let wrappedActiveState = {
+    isOpen: false,
+    user: null,
+    year: null,
+    slides: [],
+    currentIndex: 0,
+    data: null,
+    touchStartX: null,
+    touchStartY: null
+};
+let wrappedAutoPopupChecked = false;
+
+window.getAvailableWrappedYears = function () {
+    const yearSet = new Set();
+    if (state && Array.isArray(state.months)) {
+        state.months.forEach(m => {
+            if (m && m.name) {
+                const yr = m.name.split(' ').pop();
+                if (/^\d{4}$/.test(yr)) yearSet.add(yr);
+            }
+        });
+    }
+    const years = Array.from(yearSet).sort((a, b) => Number(b) - Number(a));
+    if (years.length === 0) years.push(String(new Date().getFullYear()));
+    return years;
+};
+
+window.computeYearWrappedData = function (user, year) {
+    const allRatings = getAllRatings();
+    const yearRatings = allRatings.filter(r => r.year === String(year));
+    const userRatings = yearRatings.filter(r => r.user === user);
+    const othersRatings = yearRatings.filter(r => r.user !== user);
+
+    // Count Also Consumed items in this year
+    let alsoConsumedCount = 0;
+    (state.months || []).forEach(m => {
+        const mYear = m.name ? m.name.split(' ').pop() : '';
+        if (mYear === String(year)) {
+            alsoConsumedCount += (m.entries?.[user]?.alsoConsumed || []).length;
+        }
+    });
+
+    const countsByType = { game: 0, movie: 0, book: 0 };
+    const avgsByType = { game: null, movie: null, book: null };
+    const topByType = { game: null, movie: null, book: null };
+
+    MEDIA_TYPES.forEach(type => {
+        const typeItems = userRatings.filter(r => r.type === type);
+        countsByType[type] = typeItems.length;
+        if (typeItems.length > 0) {
+            avgsByType[type] = typeItems.reduce((s, r) => s + r.rating, 0) / typeItems.length;
+            const maxRating = Math.max(...typeItems.map(r => r.rating));
+            const topTies = typeItems
+                .filter(r => r.rating === maxRating)
+                .sort((a, b) => (b.imageUrl ? 1 : 0) - (a.imageUrl ? 1 : 0) || (b.sortKey || 0) - (a.sortKey || 0));
+            topByType[type] = {
+                ...topTies[0],
+                tiedCount: topTies.length - 1
+            };
+        }
+    });
+
+    const userAvg = userRatings.length > 0
+        ? userRatings.reduce((s, r) => s + r.rating, 0) / userRatings.length
+        : 0;
+    const othersAvg = othersRatings.length > 0
+        ? othersRatings.reduce((s, r) => s + r.rating, 0) / othersRatings.length
+        : 0;
+
+    // Percentage difference vs rest of the club
+    const pctDiffVsOthers = (othersAvg > 0 && userRatings.length > 0)
+        ? ((userAvg - othersAvg) / othersAvg) * 100
+        : 0;
+
+    // Member leaderboard for this year
+    const memberAverages = USERS.map(u => {
+        const ur = yearRatings.filter(r => r.user === u);
+        return {
+            user: u,
+            count: ur.length,
+            avg: ur.length > 0 ? ur.reduce((s, r) => s + r.rating, 0) / ur.length : null
+        };
+    }).filter(m => m.avg !== null).sort((a, b) => b.avg - a.avg);
+
+    const userRankIndex = memberAverages.findIndex(m => m.user === user);
+    const totalRankedMembers = memberAverages.length;
+
+    // Lowest rated item overall
+    let lowestItem = null;
+    if (userRatings.length > 0) {
+        const minRating = Math.min(...userRatings.map(r => r.rating));
+        const lowTies = userRatings
+            .filter(r => r.rating === minRating)
+            .sort((a, b) => (b.imageUrl ? 1 : 0) - (a.imageUrl ? 1 : 0) || (b.sortKey || 0) - (a.sortKey || 0));
+        lowestItem = { ...lowTies[0], tiedCount: lowTies.length - 1 };
+    }
+
+    const tensCount = userRatings.filter(r => r.rating === 10).length;
+    const highCount = userRatings.filter(r => r.rating >= 9).length;
+    const lowCount = userRatings.filter(r => r.rating <= 4).length;
+
+    // Favorite medium (highest average)
+    let favoriteMedium = null;
+    MEDIA_TYPES.forEach(type => {
+        if (avgsByType[type] !== null) {
+            if (!favoriteMedium || avgsByType[type] > favoriteMedium.avg) {
+                favoriteMedium = { type, avg: avgsByType[type], count: countsByType[type] };
+            }
+        }
+    });
+
+    // Metacritic & Goodreads Alignment for this year
+    const metaRatings = userRatings.filter(r => r.metacritic !== null && r.metacritic !== undefined);
+    let metaMatches = 0;
+    let metaSignedSum = 0;
+    let biggestOutlier = null;
+    metaRatings.forEach(r => {
+        const ev = evaluateMetacriticMatch(r.rating, r.metacritic);
+        if (!ev) return;
+        if (ev.isMatch) metaMatches++;
+        metaSignedSum += ev.diff;
+        if (!biggestOutlier || ev.absDiff > biggestOutlier.absDiff) {
+            biggestOutlier = { ...r, ...ev };
+        }
+    });
+    const metaTotal = metaRatings.length;
+    const metaMatchPct = metaTotal > 0 ? Math.round((metaMatches / metaTotal) * 100) : null;
+    const metaAvgDiff = metaTotal > 0 ? (metaSignedSum / metaTotal) : 0;
+
+    // Taste Twin & Arch-Nemesis (compare on shared titles in this year; fallback to overall avg)
+    const peerComparisons = USERS.filter(u => u !== user).map(otherUser => {
+        const otherItems = yearRatings.filter(r => r.user === otherUser);
+        let sharedDiffSum = 0;
+        let sharedCount = 0;
+        let biggestClash = null;
+
+        userRatings.forEach(ur => {
+            const match = otherItems.find(or => or.type === ur.type && isSimilarTitle(or.title, ur.title));
+            if (match) {
+                const diff = Math.abs(ur.rating - match.rating);
+                sharedDiffSum += diff;
+                sharedCount++;
+                if (!biggestClash || diff > biggestClash.diff) {
+                    biggestClash = {
+                        title: ur.title,
+                        type: ur.type,
+                        userRating: ur.rating,
+                        otherRating: match.rating,
+                        diff
+                    };
+                }
+            }
+        });
+
+        const otherAvg = otherItems.length > 0
+            ? otherItems.reduce((s, r) => s + r.rating, 0) / otherItems.length
+            : null;
+
+        return {
+            user: otherUser,
+            sharedCount,
+            avgDiff: sharedCount > 0 ? sharedDiffSum / sharedCount : (otherAvg !== null ? Math.abs(userAvg - otherAvg) : null),
+            usedFallback: sharedCount === 0,
+            biggestClash
+        };
+    }).filter(p => p.avgDiff !== null);
+
+    let tasteTwin = null;
+    let archNemesis = null;
+    if (peerComparisons.length > 0) {
+        const sharedPeers = peerComparisons.filter(p => !p.usedFallback);
+        const pool = sharedPeers.length >= 2 ? sharedPeers : peerComparisons;
+        const sortedByClosest = [...pool].sort((a, b) => a.avgDiff - b.avgDiff || b.sharedCount - a.sharedCount);
+        tasteTwin = sortedByClosest[0];
+        if (sortedByClosest.length > 1) {
+            archNemesis = sortedByClosest[sortedByClosest.length - 1];
+        }
+    }
+
+    // Determine playful Critic Persona
+    let persona;
+    if (userRankIndex === totalRankedMembers - 1 && totalRankedMembers >= 2 && pctDiffVsOthers <= -3) {
+        persona = {
+            emoji: '🪓',
+            title: 'The Velvet Hammer',
+            quip: `Harsh, honest, and impossible to bribe. If you hand out a 9, the club stops everything and listens.`
+        };
+    } else if (userRankIndex === 0 && totalRankedMembers >= 2 && (pctDiffVsOthers >= 3 || tensCount >= 3)) {
+        persona = {
+            emoji: '🎉',
+            title: 'The Hype Machine',
+            quip: `Pure positive vibes. You came to enjoy yourself, hand out 9s and 10s, and make everyone else's picks look good.`
+        };
+    } else if (metaMatchPct !== null && metaTotal >= 4 && metaMatchPct <= 45) {
+        persona = {
+            emoji: '🌶️',
+            title: 'Certified Contrarian',
+            quip: `Critics? Never heard of 'em. You march to the beat of your own hot takes and refuse to apologize.`
+        };
+    } else if (metaMatchPct !== null && metaTotal >= 4 && metaMatchPct >= 75) {
+        persona = {
+            emoji: '🧐',
+            title: 'The Critic Whisperer',
+            quip: `Metacritic and Goodreads basically copy off your homework. Suspiciously refined taste.`
+        };
+    } else if (favoriteMedium && favoriteMedium.type === 'game' && countsByType.game >= 2) {
+        persona = {
+            emoji: '🕹️',
+            title: 'The Pixel Paladin',
+            quip: `Movies and books are cool, sure, but nothing beats a controller in hand and a solid boss fight.`
+        };
+    } else if (favoriteMedium && favoriteMedium.type === 'movie' && countsByType.movie >= 2) {
+        persona = {
+            emoji: '🍿',
+            title: 'The Certified Cinephile',
+            quip: `You live for cinema. You probably already have a Letterboxd review drafted in your head.`
+        };
+    } else if (favoriteMedium && favoriteMedium.type === 'book' && countsByType.book >= 2) {
+        persona = {
+            emoji: '📚',
+            title: 'The Literary Connoisseur',
+            quip: `Everyone else is mashing buttons while you're casually crushing thousand-page epics.`
+        };
+    } else {
+        persona = {
+            emoji: '⚖️',
+            title: 'The Balanced Oracle',
+            quip: `Cool, calm, and calibrated right at the heart of the 1x1x1 Club. The tie-breaker everyone trusts.`
+        };
+    }
+
+    return {
+        user,
+        year: String(year),
+        totalRated: userRatings.length,
+        alsoConsumedCount,
+        countsByType,
+        avgsByType,
+        topByType,
+        lowestItem,
+        userAvg,
+        othersAvg,
+        pctDiffVsOthers,
+        memberAverages,
+        userRankIndex,
+        totalRankedMembers,
+        tensCount,
+        highCount,
+        lowCount,
+        favoriteMedium,
+        metaTotal,
+        metaMatches,
+        metaMatchPct,
+        metaAvgDiff,
+        biggestOutlier,
+        tasteTwin,
+        archNemesis,
+        persona
+    };
+};
+
+function buildWrappedSlides(data) {
+    const slides = [];
+    const safeUser = escapeSearchHtml(data.user);
+    const safeYear = escapeSearchHtml(data.year);
+    const userColor = USER_COLORS[data.user] || '#ff6b6b';
+
+    // Slide 0: Dramatic Intro
+    slides.push({
+        theme: 0,
+        html: `
+            <div class="wrapped-eyebrow">✨ 1x1x1 Club Official Unofficial Report</div>
+            <div class="wrapped-big-title">${safeUser}'s ${safeYear} Wrapped</div>
+            <div class="wrapped-subtext">Another year of questionable Dictator picks, hot takes, and unsolicited reviews. Let's look at the receipts.</div>
+            <div class="wrapped-hero-number">${data.userAvg.toFixed(1)}<span style="font-size:0.42em; opacity:0.75;">/10</span></div>
+            <div class="wrapped-subtext" style="font-size:0.84rem; opacity:0.85;">Your overall ${safeYear} average across <strong>${data.totalRated}</strong> rated items${data.alsoConsumedCount > 0 ? ` (+${data.alsoConsumedCount} also consumed)` : ''}.</div>
+            <div class="wrapped-stat-pills">
+                <div class="wrapped-stat-pill">
+                    <div class="wrapped-stat-pill-num">🎮 ${data.countsByType.game}</div>
+                    <div class="wrapped-stat-pill-label">Games</div>
+                </div>
+                <div class="wrapped-stat-pill">
+                    <div class="wrapped-stat-pill-num">🎬 ${data.countsByType.movie}</div>
+                    <div class="wrapped-stat-pill-label">Movies</div>
+                </div>
+                <div class="wrapped-stat-pill">
+                    <div class="wrapped-stat-pill-num">📕 ${data.countsByType.book}</div>
+                    <div class="wrapped-stat-pill-label">Books</div>
+                </div>
+            </div>
+        `
+    });
+
+    // Slide 1: Highest Score Per Product Type
+    const renderTopPickRow = (type, icon, label) => {
+        const item = data.topByType[type];
+        if (!item) {
+            return `
+                <div class="wrapped-pick-row" style="opacity:0.65;">
+                    <div class="wrapped-pick-thumb-fallback">${icon}</div>
+                    <div class="wrapped-pick-info">
+                        <div class="wrapped-pick-cat">${label}</div>
+                        <div class="wrapped-pick-title">No ${label.toLowerCase()} rated yet</div>
+                    </div>
+                </div>
+            `;
+        }
+        const thumb = item.imageUrl
+            ? `<img src="${escapeSearchHtml(item.imageUrl)}" alt="" class="wrapped-pick-thumb" />`
+            : `<div class="wrapped-pick-thumb-fallback">${icon}</div>`;
+        const tieText = item.tiedCount > 0 ? ` · +${item.tiedCount} tied` : '';
+        return `
+            <div class="wrapped-pick-row">
+                ${thumb}
+                <div class="wrapped-pick-info">
+                    <div class="wrapped-pick-cat">${icon} Top ${label}</div>
+                    <div class="wrapped-pick-title" title="${escapeSearchHtml(item.title)}">${escapeSearchHtml(item.title)}</div>
+                    <div class="wrapped-pick-meta">${escapeSearchHtml(item.monthName)}${tieText}</div>
+                </div>
+                <div class="wrapped-pick-score" style="color:${getRatingColor(item.rating)};">${item.rating}/10</div>
+            </div>
+        `;
+    };
+
+    slides.push({
+        theme: 1,
+        html: `
+            <div class="wrapped-eyebrow">🏆 Your Crown Jewels</div>
+            <div class="wrapped-big-title">You gave your highest score to...</div>
+            <div class="wrapped-picks-stack">
+                ${renderTopPickRow('game', '🎮', 'Game')}
+                ${renderTopPickRow('movie', '🎬', 'Movie')}
+                ${renderTopPickRow('book', '📕', 'Book')}
+            </div>
+        `
+    });
+
+    // Slide 2: Hall of Shame (Lowest Rated Item)
+    if (data.lowestItem) {
+        const low = data.lowestItem;
+        const lowIcon = low.type === 'game' ? '🎮' : low.type === 'movie' ? '🎬' : '📕';
+        const roastLine = low.rating <= 3
+            ? `"You visibly aged waiting for this to be over. Truly traumatic."`
+            : low.rating <= 5
+                ? `"Not quite a crime against humanity, just aggressively mid."`
+                : `"Honestly? Even your lowest pick was pretty solid. Total softie."`;
+        const lowThumb = low.imageUrl
+            ? `<img src="${escapeSearchHtml(low.imageUrl)}" alt="" style="width:74px; height:98px; object-fit:cover; border-radius:10px; box-shadow:0 8px 20px rgba(0,0,0,0.45); flex-shrink:0;" />`
+            : `<div style="width:74px; height:98px; border-radius:10px; background:rgba(255,255,255,0.12); display:flex; align-items:center; justify-content:center; font-size:2.2rem; flex-shrink:0;">${lowIcon}</div>`;
+
+        slides.push({
+            theme: 2,
+            html: `
+                <div class="wrapped-eyebrow">💀 Hall of Shame</div>
+                <div class="wrapped-big-title">Your lowest-rated regret of ${safeYear}</div>
+                <div class="wrapped-glass-card" style="display:flex; gap:1rem; align-items:center;">
+                    ${lowThumb}
+                    <div style="min-width:0; flex:1;">
+                        <div style="font-size:0.72rem; font-weight:800; text-transform:uppercase; letter-spacing:0.08em; opacity:0.75;">${lowIcon} ${escapeSearchHtml(low.type)} · ${escapeSearchHtml(low.monthName)}</div>
+                        <div style="font-size:1.15rem; font-weight:800; margin:0.25rem 0; line-height:1.2;">${escapeSearchHtml(low.title)}</div>
+                        <div style="font-size:1.75rem; font-weight:800; color:${getRatingColor(low.rating)}; line-height:1.1;">${low.rating}/10</div>
+                        ${low.tiedCount > 0 ? `<div style="font-size:0.74rem; opacity:0.75; margin-top:0.15rem;">(Tied with ${low.tiedCount} other ${low.tiedCount === 1 ? 'regret' : 'regrets'})</div>` : ''}
+                    </div>
+                </div>
+                <div class="wrapped-subtext" style="margin-top:0.95rem; font-style:italic; text-align:center;">${roastLine}</div>
+            `
+        });
+    }
+
+    // Slide 3: Comparative Stats vs. Everyone Else
+    const absPct = Math.abs(data.pctDiffVsOthers).toFixed(1);
+    let clubHeadline = `You rated right on par with everyone else!`;
+    let clubSub = `Zero drama, perfectly calibrated to the 1x1x1 Club hive mind.`;
+    if (data.othersAvg > 0) {
+        if (data.pctDiffVsOthers <= -0.5) {
+            clubHeadline = `You rated ${absPct}% lower than everyone else, on average.`;
+            clubSub = `Tough crowd! While the rest of the club averaged ${data.othersAvg.toFixed(2)}/10, you kept the bar high at ${data.userAvg.toFixed(2)}/10.`;
+        } else if (data.pctDiffVsOthers >= 0.5) {
+            clubHeadline = `You rated ${absPct}% higher than everyone else, on average.`;
+            clubSub = `Spreading the love! While the rest of the club averaged ${data.othersAvg.toFixed(2)}/10, you cruised at ${data.userAvg.toFixed(2)}/10.`;
+        }
+    }
+
+    const leaderboardHtml = data.memberAverages.map((m, idx) => {
+        const isMe = m.user === data.user;
+        const widthPct = Math.max(10, Math.min(100, (m.avg / 10) * 100));
+        const fillColor = isMe ? '#ffffff' : (USER_COLORS[m.user] || 'rgba(255,255,255,0.55)');
+        return `
+            <div class="wrapped-bar-row">
+                <div class="wrapped-bar-label-row" style="${isMe ? 'color:#ffffff;' : 'opacity:0.85;'}">
+                    <span>#${idx + 1} ${escapeSearchHtml(m.user)}${isMe ? ' (You)' : ''}</span>
+                    <span>${m.avg.toFixed(2)}/10</span>
+                </div>
+                <div class="wrapped-bar-track">
+                    <div class="wrapped-bar-fill" style="width:${widthPct}%; background:${fillColor};"></div>
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    slides.push({
+        theme: 3,
+        html: `
+            <div class="wrapped-eyebrow">📊 You vs. The Club</div>
+            <div class="wrapped-big-title" style="font-size:clamp(1.4rem, 4.4vw, 1.85rem);">${clubHeadline}</div>
+            <div class="wrapped-subtext" style="font-size:0.86rem;">${clubSub}</div>
+            <div class="wrapped-glass-card">
+                ${leaderboardHtml || '<div style="font-size:0.85rem; opacity:0.8;">Not enough club data yet.</div>'}
+            </div>
+        `
+    });
+
+    // Slide 4: Metacritic & Goodreads Alignment (if data exists)
+    if (data.metaTotal > 0) {
+        const biasNote = Math.abs(data.metaAvgDiff) <= 2
+            ? `You were basically locked in sync with professional critics (${data.metaAvgDiff >= 0 ? '+' : ''}${data.metaAvgDiff.toFixed(1)} pts avg diff).`
+            : data.metaAvgDiff > 0
+                ? `On average, you rated +${data.metaAvgDiff.toFixed(1)} pts higher than Metacritic & Goodreads.`
+                : `On average, you rated ${data.metaAvgDiff.toFixed(1)} pts harsher than Metacritic & Goodreads.`;
+
+        const outlier = data.biggestOutlier;
+        const outlierSource = outlier && outlier.type === 'book' ? 'Goodreads' : 'Metacritic';
+        const outlierCard = outlier ? `
+            <div class="wrapped-glass-card">
+                <div style="font-size:0.7rem; font-weight:800; text-transform:uppercase; letter-spacing:0.08em; opacity:0.78; margin-bottom:0.3rem;">🌶️ Your Spiciest Hot Take</div>
+                <div style="font-weight:800; font-size:1rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeSearchHtml(outlier.title)}</div>
+                <div style="display:flex; justify-content:space-between; margin-top:0.4rem; font-size:0.84rem;">
+                    <span>You: <strong style="color:${getRatingColor(outlier.rating)};">${outlier.rating}/10</strong> (${outlier.rating * 10})</span>
+                    <span>${outlierSource}: <strong>${outlier.metacritic}</strong> (${outlier.diff > 0 ? '+' : ''}${Math.round(outlier.diff)} pts)</span>
+                </div>
+            </div>
+        ` : '';
+
+        slides.push({
+            theme: 4,
+            html: `
+                <div class="wrapped-eyebrow">🎯 Critics vs. You</div>
+                <div class="wrapped-hero-number">${data.metaMatchPct}%</div>
+                <div class="wrapped-big-title" style="font-size:1.35rem; margin-bottom:0.35rem;">Metacritic & Goodreads Match Rate</div>
+                <div class="wrapped-subtext" style="font-size:0.85rem;">${biasNote}</div>
+                ${outlierCard}
+            `
+        });
+    }
+
+    // Slide 5: Taste Twin & Arch-Nemesis
+    if (data.tasteTwin) {
+        const twin = data.tasteTwin;
+        const nemesis = data.archNemesis;
+        const twinDesc = twin.usedFallback
+            ? `Closest overall ${safeYear} scoring average (only ${twin.avgDiff.toFixed(2)} pts apart).`
+            : `Across ${twin.sharedCount} shared ${twin.sharedCount === 1 ? 'title' : 'titles'}, you only differed by ${twin.avgDiff.toFixed(2)} pts on average.`;
+        const nemesisDesc = nemesis
+            ? (nemesis.usedFallback
+                ? `Furthest overall ${safeYear} scoring average (${nemesis.avgDiff.toFixed(2)} pts apart).`
+                : `Clashed by an average of ${nemesis.avgDiff.toFixed(2)} pts across ${nemesis.sharedCount} shared ${nemesis.sharedCount === 1 ? 'title' : 'titles'}.`)
+            : '';
+        const clashQuote = nemesis && nemesis.biggestClash && nemesis.biggestClash.diff >= 1
+            ? `<div style="margin-top:0.35rem; font-size:0.76rem; color:rgba(255,255,255,0.82); background:rgba(0,0,0,0.22); padding:0.35rem 0.55rem; border-radius:8px;">Biggest beef: <strong>${escapeSearchHtml(nemesis.biggestClash.title)}</strong> (You: ${nemesis.biggestClash.userRating} vs ${escapeSearchHtml(nemesis.user)}: ${nemesis.biggestClash.otherRating})</div>`
+            : '';
+
+        slides.push({
+            theme: 5,
+            html: `
+                <div class="wrapped-eyebrow">🤝 Club Chemistry</div>
+                <div class="wrapped-big-title" style="font-size:1.65rem;">Your Soulmate & Your Nemesis</div>
+                <div class="wrapped-versus-grid">
+                    <div class="wrapped-versus-card">
+                        <div style="font-size:0.7rem; font-weight:800; text-transform:uppercase; letter-spacing:0.08em; color:#6ee7b7;">👯 Taste Twin</div>
+                        <div style="font-size:1.35rem; font-weight:800; margin:0.15rem 0;">${escapeSearchHtml(twin.user)}</div>
+                        <div style="font-size:0.82rem; opacity:0.86;">${twinDesc}</div>
+                    </div>
+                    ${nemesis ? `
+                        <div class="wrapped-versus-card">
+                            <div style="font-size:0.7rem; font-weight:800; text-transform:uppercase; letter-spacing:0.08em; color:#fda4af;">⚔️ Arch-Nemesis</div>
+                            <div style="font-size:1.35rem; font-weight:800; margin:0.15rem 0;">${escapeSearchHtml(nemesis.user)}</div>
+                            <div style="font-size:0.82rem; opacity:0.86;">${nemesisDesc}</div>
+                            ${clashQuote}
+                        </div>
+                    ` : ''}
+                </div>
+            `
+        });
+    }
+
+    // Slide 6: Your Official Club Persona (The Gag Reveal)
+    const favMedLabel = data.favoriteMedium
+        ? `${data.favoriteMedium.type === 'game' ? '🎮 Games' : data.favoriteMedium.type === 'movie' ? '🎬 Movies' : '📕 Books'} (${data.favoriteMedium.avg.toFixed(1)} avg)`
+        : 'All Media';
+
+    slides.push({
+        theme: 6,
+        html: `
+            <div style="text-align:center;">
+                <div class="wrapped-eyebrow">🎭 Your ${safeYear} Club Archetype</div>
+                <div class="wrapped-persona-emoji">${data.persona.emoji}</div>
+                <div class="wrapped-big-title">${escapeSearchHtml(data.persona.title)}</div>
+                <div class="wrapped-subtext" style="max-width:340px; margin:0 auto;">${escapeSearchHtml(data.persona.quip)}</div>
+                <div class="wrapped-stat-pills" style="grid-template-columns: repeat(2, 1fr); margin-top:1.2rem;">
+                    <div class="wrapped-stat-pill">
+                        <div class="wrapped-stat-pill-num" style="font-size:1.05rem;">${favMedLabel}</div>
+                        <div class="wrapped-stat-pill-label">Favorite Medium</div>
+                    </div>
+                    <div class="wrapped-stat-pill">
+                        <div class="wrapped-stat-pill-num" style="font-size:1.05rem;">⭐ ${data.tensCount} Perfect 10${data.tensCount === 1 ? '' : 's'}</div>
+                        <div class="wrapped-stat-pill-label">${data.lowCount} Brutal (≤4)</div>
+                    </div>
+                </div>
+            </div>
+        `
+    });
+
+    // Slide 7: Shareable Summary Receipt
+    const vsClubShort = data.othersAvg > 0
+        ? `${data.pctDiffVsOthers >= 0 ? '+' : ''}${data.pctDiffVsOthers.toFixed(1)}% vs club`
+        : `${data.userAvg.toFixed(1)}/10 avg`;
+
+    slides.push({
+        theme: 7,
+        html: `
+            <div class="wrapped-eyebrow">✨ That's a Wrap, ${safeUser}!</div>
+            <div class="wrapped-big-title" style="font-size:1.55rem; margin-bottom:0.25rem;">${data.persona.emoji} ${escapeSearchHtml(data.persona.title)}</div>
+            <div class="wrapped-summary-list">
+                <div class="wrapped-summary-row">
+                    <span class="wrapped-summary-key">🎮 Top Game</span>
+                    <span class="wrapped-summary-val">${data.topByType.game ? `${escapeSearchHtml(data.topByType.game.title)} (${data.topByType.game.rating}/10)` : '—'}</span>
+                </div>
+                <div class="wrapped-summary-row">
+                    <span class="wrapped-summary-key">🎬 Top Movie</span>
+                    <span class="wrapped-summary-val">${data.topByType.movie ? `${escapeSearchHtml(data.topByType.movie.title)} (${data.topByType.movie.rating}/10)` : '—'}</span>
+                </div>
+                <div class="wrapped-summary-row">
+                    <span class="wrapped-summary-key">📕 Top Book</span>
+                    <span class="wrapped-summary-val">${data.topByType.book ? `${escapeSearchHtml(data.topByType.book.title)} (${data.topByType.book.rating}/10)` : '—'}</span>
+                </div>
+                <div class="wrapped-summary-row">
+                    <span class="wrapped-summary-key">📊 Club Diff</span>
+                    <span class="wrapped-summary-val">${data.userAvg.toFixed(2)}/10 (${vsClubShort})</span>
+                </div>
+                ${data.metaMatchPct !== null ? `
+                <div class="wrapped-summary-row">
+                    <span class="wrapped-summary-key">🎯 Critic Match</span>
+                    <span class="wrapped-summary-val">${data.metaMatchPct}% (${data.metaMatches}/${data.metaTotal})</span>
+                </div>` : ''}
+                ${data.tasteTwin ? `
+                <div class="wrapped-summary-row">
+                    <span class="wrapped-summary-key">👯 Taste Twin</span>
+                    <span class="wrapped-summary-val">${escapeSearchHtml(data.tasteTwin.user)}</span>
+                </div>` : ''}
+            </div>
+            <button type="button" id="wrapped-copy-btn" class="wrapped-copy-btn" onclick="copyWrappedSummary()">📋 Copy Recap for Group Chat</button>
+        `
+    });
+
+    return slides;
+}
+
+function renderWrappedModalFrame() {
+    const modal = document.getElementById('year-wrapped-modal');
+    if (!modal || !wrappedActiveState.isOpen) return;
+
+    const { slides, currentIndex, user, year } = wrappedActiveState;
+    const slide = slides[currentIndex];
+    if (!slide) return;
+
+    const progressHtml = slides.map((_, idx) => {
+        const cls = idx < currentIndex ? 'done' : (idx === currentIndex ? 'active' : '');
+        return `<div class="wrapped-progress-seg ${cls}" onclick="wrappedGoToSlide(${idx})" title="Slide ${idx + 1}"></div>`;
+    }).join('');
+
+    const isFirst = currentIndex === 0;
+    const isLast = currentIndex === slides.length - 1;
+
+    modal.innerHTML = `
+        <div class="wrapped-story-card wrapped-theme-${slide.theme}" id="wrapped-story-card" onclick="event.stopPropagation()">
+            <div class="wrapped-top-chrome">
+                <div class="wrapped-progress-bar">${progressHtml}</div>
+                <div class="wrapped-header-row">
+                    <div class="wrapped-brand-pill">✨ 1x1x1 WRAPPED · ${escapeSearchHtml(year)} · ${escapeSearchHtml(user)}</div>
+                    <button type="button" class="wrapped-close-btn" onclick="closeYearWrapped()" title="Close" aria-label="Close">✕</button>
+                </div>
+            </div>
+
+            <div class="wrapped-slide-body">
+                ${slide.html}
+            </div>
+
+            <div class="wrapped-footer">
+                <button type="button" class="wrapped-nav-btn" onclick="wrappedPrevSlide()" ${isFirst ? 'disabled' : ''}>← Back</button>
+                <div>
+                    <div class="wrapped-slide-counter" style="text-align:center;">${currentIndex + 1} / ${slides.length}</div>
+                    <div class="wrapped-swipe-hint">Swipe or use ← →</div>
+                </div>
+                ${isLast
+                    ? `<button type="button" class="wrapped-nav-btn wrapped-next-primary" onclick="closeYearWrapped()">Done ✓</button>`
+                    : `<button type="button" class="wrapped-nav-btn wrapped-next-primary" onclick="wrappedNextSlide()">Next →</button>`
+                }
+            </div>
+        </div>
+    `;
+
+    // Wire touch swipe on the freshly rendered card
+    const cardEl = document.getElementById('wrapped-story-card');
+    if (cardEl) {
+        cardEl.addEventListener('touchstart', (e) => {
+            if (!e.touches || e.touches.length === 0) return;
+            wrappedActiveState.touchStartX = e.touches[0].clientX;
+            wrappedActiveState.touchStartY = e.touches[0].clientY;
+        }, { passive: true });
+
+        cardEl.addEventListener('touchend', (e) => {
+            if (wrappedActiveState.touchStartX === null || !e.changedTouches || e.changedTouches.length === 0) return;
+            const dx = e.changedTouches[0].clientX - wrappedActiveState.touchStartX;
+            const dy = e.changedTouches[0].clientY - wrappedActiveState.touchStartY;
+            wrappedActiveState.touchStartX = null;
+            wrappedActiveState.touchStartY = null;
+            if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy)) {
+                if (dx < 0) wrappedNextSlide();
+                else wrappedPrevSlide();
+            }
+        }, { passive: true });
+    }
+}
+
+window.openYearWrapped = function (user, year, isAutoPopup = false) {
+    const targetUser = user || currentUser || USERS[0];
+    const availYears = getAvailableWrappedYears();
+    const targetYear = String(year || availYears[0] || new Date().getFullYear());
+
+    const data = computeYearWrappedData(targetUser, targetYear);
+    if (!data || data.totalRated === 0) {
+        if (!isAutoPopup) {
+            alert(`${targetUser} doesn't have any rated items in ${targetYear} yet!`);
+        }
+        return false;
+    }
+
+    if (isAutoPopup) {
+        try {
+            localStorage.setItem(`wrappedSeen_${targetYear}_${targetUser}`, '1');
+        } catch (e) { }
+    }
+
+    wrappedActiveState = {
+        isOpen: true,
+        user: targetUser,
+        year: targetYear,
+        slides: buildWrappedSlides(data),
+        currentIndex: 0,
+        data,
+        touchStartX: null,
+        touchStartY: null
+    };
+
+    const modal = document.getElementById('year-wrapped-modal');
+    if (!modal) return false;
+    modal.onclick = () => closeYearWrapped();
+    renderWrappedModalFrame();
+    modal.classList.remove('hidden');
+    return true;
+};
+
+window.closeYearWrapped = function () {
+    wrappedActiveState.isOpen = false;
+    const modal = document.getElementById('year-wrapped-modal');
+    if (modal) {
+        modal.classList.add('hidden');
+        modal.innerHTML = '';
+    }
+};
+
+window.wrappedNextSlide = function () {
+    if (!wrappedActiveState.isOpen) return;
+    if (wrappedActiveState.currentIndex < wrappedActiveState.slides.length - 1) {
+        wrappedActiveState.currentIndex++;
+        renderWrappedModalFrame();
+    } else {
+        closeYearWrapped();
+    }
+};
+
+window.wrappedPrevSlide = function () {
+    if (!wrappedActiveState.isOpen) return;
+    if (wrappedActiveState.currentIndex > 0) {
+        wrappedActiveState.currentIndex--;
+        renderWrappedModalFrame();
+    }
+};
+
+window.wrappedGoToSlide = function (idx) {
+    if (!wrappedActiveState.isOpen) return;
+    if (idx >= 0 && idx < wrappedActiveState.slides.length) {
+        wrappedActiveState.currentIndex = idx;
+        renderWrappedModalFrame();
+    }
+};
+
+window.launchWrappedFromStats = function () {
+    const yearEl = document.getElementById('wrapped-stats-year');
+    const userEl = document.getElementById('wrapped-stats-user');
+    const year = yearEl ? yearEl.value : getAvailableWrappedYears()[0];
+    const user = userEl ? userEl.value : (currentUser || USERS[0]);
+    openYearWrapped(user, year, false);
+};
+
+window.copyWrappedSummary = function () {
+    const d = wrappedActiveState.data;
+    if (!d) return;
+    const vsText = d.othersAvg > 0
+        ? `${Math.abs(d.pctDiffVsOthers).toFixed(1)}% ${d.pctDiffVsOthers >= 0 ? 'higher' : 'lower'} than the club avg`
+        : `${d.userAvg.toFixed(2)}/10 avg`;
+    const lines = [
+        `✨ ${d.user}'s ${d.year} 1x1x1 Club Wrapped ✨`,
+        `${d.persona.emoji} Persona: ${d.persona.title}`,
+        `📊 Avg Score: ${d.userAvg.toFixed(2)}/10 (${vsText})`,
+        d.topByType.game ? `🎮 Top Game: ${d.topByType.game.title} (${d.topByType.game.rating}/10)` : null,
+        d.topByType.movie ? `🎬 Top Movie: ${d.topByType.movie.title} (${d.topByType.movie.rating}/10)` : null,
+        d.topByType.book ? `📕 Top Book: ${d.topByType.book.title} (${d.topByType.book.rating}/10)` : null,
+        d.lowestItem ? `💀 Lowest Regret: ${d.lowestItem.title} (${d.lowestItem.rating}/10)` : null,
+        d.metaMatchPct !== null ? `🎯 Critic Match Rate: ${d.metaMatchPct}%` : null,
+        d.tasteTwin ? `👯 Taste Twin: ${d.tasteTwin.user}` : null,
+        d.archNemesis ? `⚔️ Arch-Nemesis: ${d.archNemesis.user}` : null
+    ].filter(Boolean).join('\n');
+
+    const btn = document.getElementById('wrapped-copy-btn');
+    const showCopied = () => {
+        if (btn) {
+            const orig = btn.textContent;
+            btn.textContent = '✓ Copied to Clipboard!';
+            setTimeout(() => { if (btn) btn.textContent = orig; }, 2000);
+        }
+    };
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(lines).then(showCopied).catch(() => {
+            alert(lines);
+        });
+    } else {
+        alert(lines);
+    }
+};
+
+function maybeTriggerOneTimeWrapped() {
+    if (wrappedAutoPopupChecked || !currentUser || !state.months || state.months.length === 0) return;
+
+    const availYears = getAvailableWrappedYears();
+    // Pick the most recent year in which the logged-in user has at least 1 rating
+    const allRatings = getAllRatings();
+    const targetYear = availYears.find(yr => allRatings.some(r => r.year === yr && r.user === currentUser));
+    if (!targetYear) return;
+
+    const seenKey = `wrappedSeen_${targetYear}_${currentUser}`;
+    try {
+        if (localStorage.getItem(seenKey)) {
+            wrappedAutoPopupChecked = true;
+            return;
+        }
+    } catch (e) { }
+
+    wrappedAutoPopupChecked = true;
+    setTimeout(() => {
+        // Don't interrupt if login overlay is visible or another modal is already open
+        const loginEl = document.getElementById('login-overlay');
+        if (loginEl && loginEl.style.display !== 'none') return;
+        if (!wrappedActiveState.isOpen) {
+            openYearWrapped(currentUser, targetYear, true);
+        }
+    }, 650);
+}
+
+// Keyboard navigation for Year Wrapped modal
+document.addEventListener('keydown', (e) => {
+    if (!wrappedActiveState.isOpen) return;
+    if (e.key === 'Escape') {
+        e.preventDefault();
+        closeYearWrapped();
+    } else if (e.key === 'ArrowRight' || e.key === ' ') {
+        e.preventDefault();
+        wrappedNextSlide();
+    } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        wrappedPrevSlide();
+    }
+});
